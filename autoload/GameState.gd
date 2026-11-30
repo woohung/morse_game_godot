@@ -14,6 +14,7 @@ enum State {
 }
 
 var current_state: State = State.MAIN_MENU
+signal state_changed
 
 # --- session data (was GameData) ---
 var nickname := ""
@@ -108,6 +109,7 @@ func _ready() -> void:
 	_init_difficulty_menu()
 
 func _init_main_menu() -> void:
+	Rhythm.reset(2.5 * Config.DIT)
 	menu_options = [
 		{"text": "START SHIFT", "key": "S", "action": "start", "note": "WORDS OR HISTORIC TELEGRAMS"},
 		{"text": "RADIO SCHOOL", "key": "R", "action": "practice", "note": "LEARN THE CODE, LETTER BY LETTER"},
@@ -124,11 +126,11 @@ func _init_difficulty_menu() -> void:
 	selected_difficulty_index = 0
 
 func change_state(new_state: State) -> void:
+	var previous := current_state
 	current_state = new_state
 	match new_state:
 		State.MAIN_MENU:
 			_init_main_menu()
-			Rhythm.reset()  # whoever keys next is likely someone else
 		State.DIFFICULTY_SELECT:
 			_init_difficulty_menu()
 		State.NICKNAME_INPUT:
@@ -148,6 +150,8 @@ func change_state(new_state: State) -> void:
 		State.PRACTICE:
 			practice_completed = 0
 			practice_errors = 0
+	if new_state != previous:
+		state_changed.emit()
 
 func move_menu_selection(direction: int) -> void:
 	if current_state == State.MAIN_MENU:

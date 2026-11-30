@@ -13,6 +13,17 @@ same BBS/telegraph aesthetic, same word-decoding gameplay — new engine.
 
 No Python, no venv needed for this part — it's pure GDScript.
 
+## Desktop exports
+
+Install the matching Godot export templates, then use **Project → Export**.
+The included presets target Windows x64, macOS universal, and Linux x64.
+Export to a separate folder rather than the source directory. The macOS
+preset uses ad-hoc signing for local builds; it does not notarize the app.
+
+The presets bundle the game's original sounds. The Linux build is playable
+with SPACE; to use the Pi's physical key, follow the source-run instructions
+below or place `hardware/key_bridge.py` beside the exported executable.
+
 ## What's here
 
 Ported 1:1 from the Python source (`../morse_game/src/`):
@@ -48,8 +59,8 @@ and sends `DOWN` / `UP <seconds>` datagrams to `127.0.0.1:5005`.
 `autoload/TelegraphKey.gd` listens there and **starts the bridge itself** on
 Linux, and the bridge exits when the game does. The key acts exactly like
 SPACE: starts the round on the "connecting" screen, dot/dash in game and
-practice. Menus stay on the keyboard. The status bar shows `KEY ONLINE` when
-the bridge is alive.
+practice. Menus and callsign entry also work with the key (see below).
+The status bar shows `KEY ONLINE` when the bridge is alive.
 
 - On the first run from a fresh clone, open `project.godot` in the Godot
   editor to import the assets, or run `godot --headless --path . --import`.
@@ -69,6 +80,42 @@ the bridge is alive.
 - Disable the bridge: run Godot with `-- --no-key-bridge`.
 - Every key press is logged by the bridge (`key_bridge: DOWN` / `UP 0.1234`)
   to Godot's stdout — `run_pi.sh` output, e.g. `/tmp/morse_godot.log`.
+
+## Key commands (Morse on the menus)
+
+The telegraph key (or SPACE) keys whole commands on the menu-like screens;
+each screen prints its codes. Letter timing is the same adaptive `Rhythm` as
+in play. Decoding commits after the inter-letter pause, so a command is
+keyed without a pause inside it, with a pause between its letters.
+
+| Screen | Code | Action |
+|---|---|---|
+| Main menu | `...` | START SHIFT |
+| | `.-.` | RADIO SCHOOL |
+| | `.-..` | STATION LOG |
+| | `........` (`HH`) | clear the pending menu input |
+| Class select | `-.` / `-..-` / `-` | NOVICE / EXTRA / TELEGRAPHER (starts) |
+| | `...-.-` or `-...` | back to menu |
+| Callsign | `A-Z` `0-9` `-` | type the callsign |
+| | `.-.-.` | CONFIRM |
+| | `........` | DELETE last character |
+| | `...-.-` | MENU (abort) |
+| Station log | `-` | next table |
+| | `...-.-` or `-...` | MENU |
+| Key check | Dot, dash, then another short press | calibrate and start on release |
+| | Hold 2 seconds and release | MENU |
+| During a shift | `........` (`HH`) | clear current letter input (like C) |
+| | `...-.-` (`SK`) twice within 10 seconds | abort without logging the shift score |
+| Radio school | `...-.-` | MENU |
+| | `-...-` | NEXT MODE (TAB) |
+| | `.-.-.` | REPLAY sound (by-ear mode, ENTER) |
+| | `........` (`HH`) | clear current letter input (like C) |
+| Main menu, shift, radio school | `.-...` (`AS`) | toggle the ether (like M) |
+| End of shift | Press after the skip prompt | show QSL early |
+| QSL | Dot / dash / hold 2 seconds and release | new shift / menu / station log |
+
+Key each prosign as one group (for example, eight dots without a letter
+pause for `HH`). Ctrl+Alt+Q and F11 stay keyboard-only.
 
 ### Megohmmeter needle
 
@@ -181,6 +228,35 @@ keyed at 90%+. Each target is first sent as sound (`Radio.play_cw`, 600 Hz,
 distinct from the 700 Hz sidetone) — listen, then key it back. The chart
 shows the whole order: learned bright, newest amber, the rest faint.
 
+## Custom telegrams (optional)
+
+Add `telegrams.json` to the Godot user data folder and restart:
+
+| System | Default user data folder |
+|---|---|
+| Windows | `%APPDATA%\Godot\app_userdata\Morse BBS` |
+| macOS | `~/Library/Application Support/Godot/app_userdata/Morse BBS` |
+| Linux / Raspberry Pi | `${XDG_DATA_HOME:-$HOME/.local/share}/godot/app_userdata/Morse BBS` |
+
+```json
+[
+  {"id": "01", "text": "TEST MESSAGE"},
+  {"id": "02", "text": "SIGNAL RECEIVED", "featured": true}
+]
+```
+
+Use unique two-digit string IDs and text in uppercase, with single spaces
+between words and only characters from the game's Morse alphabet. Custom
+entries join the Telegrapher rotation, not the background ether. When
+available, featured entries are preferred in one draw in three. Keep IDs
+attached to their messages so archive entries remain valid.
+
+Missing file: only the original catalog is used. Invalid entries are skipped
+if at least one entry is valid. An unreadable, malformed, or wholly invalid
+file stops startup with an explanation and exit code 78. The kiosk waits for
+you to fix or remove the file and restart. Removing the file does not erase
+archive entries.
+
 ## LinkmeetupBBS touches
 
 - The main menu shows the **Morse BBS logo** (`scripts/MorseBbsLogo.gd`),
@@ -247,8 +323,7 @@ shows the whole order: learned bright, newest amber, the rest faint.
   keypress (not SPACE, the Morse key; pitch varied each time), the carriage
   return on ESC, and a sheet of paper going in when a license class is
   chosen. `Radio.gd` loads them from the
-  files at runtime; `sounds/.gdignore` keeps the editor from importing them
-  (the Pi runs from source, so an export would need them imported instead).
+  files at runtime; the `Keep File` import mode preserves the raw WAVs in exports.
 - **Telegram archive**: every historic message an operator delivers whole
   is filed under their callsign (`user://telegram_archive.json`, via
   `HighScores.add_to_archive`); 3 times in 4 the next telegram is one they

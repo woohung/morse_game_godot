@@ -7,6 +7,9 @@ extends Node
 ## pattern isn't a character) and whether it matched the target.
 signal letter_decoded(letter: String, correct: bool)
 
+## A prosign recognized as a command instead of a gameplay letter.
+signal key_command(command: String)
+
 var current_sequence := ""
 var key_check_dot := 0.0   # the dot keyed on the key check, to judge the dash by
 var last_element_time: float = -1.0
@@ -77,10 +80,7 @@ func on_key_press() -> void:
 		GameState.cursor_timer = Time.get_unix_time_from_system()
 		TelegraphKey.set_needle(Config.NEEDLE_DEFLECTION)
 	elif GameState.current_state == GameState.State.READY:
-		if GameState.connection_phase >= 2:
-			start_game_from_ready()
-		else:
-			TelegraphKey.set_needle(Config.NEEDLE_DEFLECTION)
+		TelegraphKey.set_needle(Config.NEEDLE_DEFLECTION)
 
 func on_key_release(press_duration: float) -> void:
 	TelegraphKey.set_needle(0.0)
@@ -99,6 +99,8 @@ func on_key_release(press_duration: float) -> void:
 
 func check_morse_input() -> void:
 	if current_sequence.is_empty() or GameState.current_state != GameState.State.PLAYING:
+		return
+	if _consume_key_command(false):
 		return
 
 	var word := GameState.current_word
@@ -162,6 +164,8 @@ func check_timeouts(delta: float) -> void:
 	if not current_sequence.is_empty() and last_element_time >= 0.0:
 		if now - last_element_time >= Rhythm.letter_gap():
 			check_morse_input()
+			if GameState.current_state != GameState.State.PLAYING:
+				return
 			last_element_time = now
 
 	if GameState.is_word_time_expired():
@@ -446,6 +450,9 @@ func check_practice_morse_input() -> void:
 	if current_sequence.is_empty() or GameState.current_state != GameState.State.PRACTICE:
 		return
 
+	if _consume_key_command(true):
+		return
+
 	current_sequence = Rhythm.settle(current_sequence, Morse.encode(GameState.practice_letter))
 	var decoded := Morse.decode(current_sequence)
 	if decoded.is_empty():
@@ -472,6 +479,16 @@ func check_practice_morse_input() -> void:
 
 	current_sequence = ""
 
+func _consume_key_command(practice: bool) -> bool:
+	var command: String = {Morse.HH: "clear", Morse.SK: "back", Morse.AS: "ether"}.get(current_sequence, "")
+	if practice and command.is_empty():
+		command = {"-...-": "next", ".-.-.": "replay"}.get(current_sequence, "")
+	if command.is_empty():
+		return false
+	current_sequence = ""
+	key_command.emit(command)
+	return true
+
 func clear_practice_input() -> void:
 	if GameState.current_state != GameState.State.PRACTICE:
 		return
@@ -488,6 +505,8 @@ func check_practice_timeouts() -> void:
 	if not current_sequence.is_empty() and last_element_time >= 0.0:
 		if now - last_element_time >= Rhythm.letter_gap():
 			check_practice_morse_input()
+			if GameState.current_state != GameState.State.PRACTICE:
+				return
 			last_element_time = now
 
 	if GameState.practice_next_letter_time >= 0.0 and now >= GameState.practice_next_letter_time:

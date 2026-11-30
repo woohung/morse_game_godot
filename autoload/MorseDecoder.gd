@@ -1,6 +1,10 @@
 extends Node
 ## Ported from morse_game/src/core/morse_decoder.py
 
+const HH := "........"
+const SK := "...-.-"
+const AS := ".-..."
+
 const CODE := {
 	"A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".",
 	"F": "..-.", "G": "--.", "H": "....", "I": "..", "J": ".---",

@@ -17,6 +17,8 @@ const WORD_SLOT_COLS := 7
 const ALLOWED_NICK_CHARS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 const Logo := preload("res://scripts/MorseBbsLogo.gd")
+const PODCAST_WORDMARK: Texture2D = preload("res://assets/donasdoshlo-wordmark.png")
+const PODCAST_QR: Texture2D = preload("res://assets/donasdoshlo-qr.svg")
 const EasterEggScript := preload("res://scripts/EasterEgg.gd")
 const PaperTapeScript := preload("res://scripts/PaperTape.gd")
 ## VGA palette the BBS art is drawn for (index 0 is left transparent).
@@ -39,13 +41,16 @@ var offset_y := 0.0
 var space_pressed := false
 var space_press_time := 0.0
 var telegraph_pressed := false
+const LONG_KEY_HOLD := 2.0
 var easter_egg: Control
 var tape: Control
 var tape_state := -1
 var quitting := false
-## ESC during a shift only aborts if pressed again before this time.
+## The key needs time to send a second complete prosign.
 const ABORT_CONFIRM_SECONDS := 2.5
+const KEY_ABORT_CONFIRM_SECONDS := 10.0
 var abort_armed_until := 0.0
+var abort_by_morse := false
 
 ## Canvas the drawing helpers draw into: Main itself for the static grid,
 ## `dynamic` for the parts of a screen that change while it's shown.
@@ -77,6 +82,10 @@ const MENU_MORSE_IDLE_CLEAR := 4.0
 var menu_sequence := ""
 var menu_decoded := ""
 var menu_last_element := -1.0
+## The screen the unfinished sequence and the current press belong to; a
+## screen change drops the sequence and ignores the press's release.
+var key_command_state := -1
+var key_press_state := -1
 
 ## Main menu layout (grid rows). Under the logo and a separator, the
 ## station's duty sheet (rows 17-23); the ether monitor fills the rows from
@@ -225,6 +234,8 @@ func _ready() -> void:
 	easter_egg.main = self
 	add_child(easter_egg)
 	Controller.letter_decoded.connect(_on_letter_decoded)
+	Controller.key_command.connect(_on_keyed_game_command)
+	GameState.state_changed.connect(_on_input_state_changed)
 	get_viewport().size_changed.connect(recompute_grid)
 	TelegraphKey.key_down.connect(_on_telegraph_down)
 	TelegraphKey.key_up.connect(_on_telegraph_up)
@@ -269,7 +280,7 @@ func recompute_grid() -> void:
 	backdrop.size = vp
 
 func _process(delta: float) -> void:
-	_update_menu_morse()
+	_update_key_commands()
 	var glow_target := 1.0 if Radio.enable_ether else 0.0
 	rx_glow = move_toward(rx_glow, glow_target, delta / (RX_WARM_SECONDS if glow_target > rx_glow else RX_COOL_SECONDS))
 	_update_s_meter()
@@ -380,8 +391,10 @@ func _dynamic_key() -> Array:
 		GameState.State.SHIFT_END:
 			var t := Time.get_unix_time_from_system() - gs.shift_end_time
 			key.append_array([mini(int(t * 12), 30), int(t * 4), t >= Config.SHIFT_END_SKIP_AFTER])
+		GameState.State.DIFFICULTY_SELECT, GameState.State.HIGH_SCORES:
+			key.append(menu_sequence)
 		GameState.State.NICKNAME_INPUT:
-			key.append(_sign_revealed())
+			key.append_array([_sign_revealed(), menu_sequence])
 		GameState.State.PRACTICE:
 			key.append_array([gs.practice_letter, gs.practice_letter_color, gs.practice_completed,
 				gs.practice_errors, Time.get_ticks_msec() / FLICKER_STEP_MS, gs.practice_level,
@@ -403,8 +416,13 @@ func _draw_dynamic() -> void:
 			_draw_shift_end()
 		GameState.State.PRACTICE:
 			_draw_practice_dynamic()
+		GameState.State.DIFFICULTY_SELECT, GameState.State.HIGH_SCORES:
+			_draw_menu_morse(rows - 5)
 		GameState.State.NICKNAME_INPUT:
 			_draw_signature()
+			if not _signing():
+				draw_text_at(3, rows - 6, "MORSE INPUT:", Config.COLORS.hint)
+				_draw_command_marks(17, rows - 6, menu_sequence, Config.COLORS.morse)
 		GameState.State.GAME_OVER:
 			_draw_qsl_stamp(_qsl_card_rect())
 	_draw_status_leds()
@@ -550,7 +568,7 @@ func _fill_blank(from_row: int) -> void:
 		draw_row(r, empty_row_str(), Config.COLORS.border)
 		r += 1
 
-func draw_status_bar() -> void:
+func draw_status_bar(footer := "") -> void:
 	var status_row := rows - 2
 	var time_str := Time.get_time_string_from_system().substr(0, 5)
 	var key_str := "KEY ONLINE" if TelegraphKey.is_online() else "KEY OFFLINE"
@@ -562,7 +580,10 @@ func draw_status_bar() -> void:
 	if pad >= 1:
 		content = prefix + " ".repeat(pad) + STATUS_LEDS + "  " + time_str
 		status_led_col = 2 + prefix.length() + pad
-	draw_row(status_row - 1, sep_heavy(), Config.COLORS.border)
+	if footer.is_empty():
+		draw_row(status_row - 1, sep_heavy(), Config.COLORS.border)
+	else:
+		draw_row(status_row - 1, fmt(footer), Config.COLORS.hint)
 	_ci.draw_rect(Rect2(offset_x, offset_y + status_row * CHAR_H, cols * CHAR_W, CHAR_H), Config.COLORS.status_bg)
 	draw_row(status_row, fmt(content), Config.COLORS.status_text)
 	draw_row(status_row + 1, border_bottom(), Config.COLORS.border)
@@ -622,16 +643,18 @@ func _draw_static_screen() -> void:
 
 # ---------------------------------------------------------------- screens
 
-## The LinkmeetupBBS ANSI logo, centered, as colored half-block cells.
-func _draw_logo(top_row: int) -> void:
-	var w: int = Logo.ROWS[0][0].length()
-	var start_col := (cols - w) / 2
+## Fit the ANSI key and title as one artwork, without stretching the cells.
+func _draw_logo(area: Rect2) -> void:
+	var art_size := Vector2(Logo.ROWS[0][0].length() * CHAR_W, Logo.ROWS.size() * CHAR_H)
+	var art_scale := minf(1.0, minf(area.size.x / art_size.x, area.size.y / art_size.y))
+	var origin := (area.get_center() - art_size * art_scale / 2.0).round()
+	_ci.draw_set_transform(origin, 0.0, Vector2.ONE * art_scale)
 	for r in Logo.ROWS.size():
 		var glyphs: String = Logo.ROWS[r][0]
 		var fg: String = Logo.ROWS[r][1]
 		var bg: String = Logo.ROWS[r][2]
 		for i in glyphs.length():
-			var cell := Vector2(offset_x + (start_col + i) * CHAR_W, offset_y + (top_row + r) * CHAR_H)
+			var cell := Vector2(i * CHAR_W, r * CHAR_H)
 			var b := int(bg[i])
 			if b != 0:
 				_ci.draw_rect(Rect2(cell, Vector2(CHAR_W, CHAR_H)), VGA[b])
@@ -644,6 +667,21 @@ func _draw_logo(top_row: int) -> void:
 				_ci.draw_rect(Rect2(cell, Vector2(CHAR_W, CHAR_H / 2)), color)
 			elif ch == "▄":
 				_ci.draw_rect(Rect2(cell + Vector2(0, CHAR_H / 2), Vector2(CHAR_W, CHAR_H - CHAR_H / 2)), color)
+	_ci.draw_set_transform(Vector2.ZERO)
+
+
+func _draw_podcast_card(left: float, center_y: float) -> float:
+	const PADDING := 16.0
+	const GAP := 8.0
+	var qr_size := PODCAST_QR.get_size()
+	var title_height := roundf(qr_size.x * PODCAST_WORDMARK.get_height() / PODCAST_WORDMARK.get_width())
+	var card_size := Vector2(qr_size.x, title_height + GAP + qr_size.y) + Vector2.ONE * 2.0 * PADDING
+	var card := Rect2(Vector2(left, roundf(center_y - card_size.y / 2.0)), card_size)
+	_draw_paper(card)
+	var content := card.position + Vector2.ONE * PADDING
+	_ci.draw_texture_rect(PODCAST_WORDMARK, Rect2(content, Vector2(qr_size.x, title_height)), false)
+	_ci.draw_texture_rect(PODCAST_QR, Rect2(content + Vector2(0, title_height + GAP), qr_size), false)
+	return card.end.x
 
 func _draw_main_menu() -> void:
 	draw_row(0, border_top(), Config.COLORS.border)
@@ -651,10 +689,15 @@ func _draw_main_menu() -> void:
 	var node := "NODE 1 - CP/M 2.2 - 64KB"
 	draw_text_at(cols - 2 - node.length(), 1, node, Config.COLORS.hint)
 	draw_row(2, sep_heavy(), Config.COLORS.border)
-	_draw_logo(3)
+	const ART_TOP_ROW := 3
+	var art_top := offset_y + ART_TOP_ROW * CHAR_H
+	var art_height := (ORDERS_TOP_ROW - 1 - ART_TOP_ROW) * CHAR_H
+	var art_left := _draw_podcast_card(offset_x + 2 * CHAR_W + 4, art_top + art_height / 2.0) + 2 * CHAR_W
+	var art_right := offset_x + (cols - 2) * CHAR_W
+	_draw_logo(Rect2(art_left, art_top, art_right - art_left, art_height))
 	draw_row(ORDERS_TOP_ROW - 1, sep_light(), Config.COLORS.border)
-	draw_row(ETHER_ROW - 1, sep_light(), Config.COLORS.border)
-	draw_status_bar()
+	draw_row(ETHER_ROW - 1, fmt(""), Config.COLORS.border)
+	draw_status_bar("HH ........ CLEAR INPUT   AS .-... ETHER")
 	_draw_duty_sheet()
 
 ## The menu as the station's duty sheet: one typed form across the screen.
@@ -698,6 +741,8 @@ func _draw_duty_sheet() -> void:
 		var key_x := mid - 3 * adv
 		var dots := int((key_x - label_end - adv) / adv)
 		_ink_text(label_end + adv / 2.0, ly, ".".repeat(maxi(0, dots)), small, Color(INK, 0.3))
+		var code := Morse.encode(String(o["key"]))
+		_ink_text(key_x - code.length() * adv - adv, ly, code, small, Color(INK, 0.5))
 		_ink_text(key_x, ly, String(o["key"]), small, INK_RED)
 	# records
 	for i in HighScores.TABLES.size():
@@ -718,23 +763,16 @@ func _draw_duty_sheet() -> void:
 	_ci.draw_rect(Rect2(left, y - 12, right - left, 1), Color(INK, 0.45))
 	var o_sel: Dictionary = GameState.menu_options[GameState.selected_menu_index]
 	_ink_text(left, y, "> " + String(o_sel["note"]), small, Color(INK, 0.65))
-	var beat := "BEAT A RECORD TO GET HERE"
-	_ink_text(right - beat.length() * adv, y, beat, small, Color(INK, 0.5))
+	var key_hint := "KEY: ... START  .-. SCHOOL  .-.. LOG"
+	_ink_text(right - key_hint.length() * adv, y, key_hint, small, Color(INK, 0.5))
 
-## License class select: the two classes, and what the highlighted one means.
-## Class select as two paper licenses side by side; the chosen one is lifted
-## and the other dimmed. Each shows a sample word the way that class sees it
-## (NOVICE with the code under the letters, EXTRA without).
-## Class select as three paper licenses side by side; the chosen one is
-## lifted and the others dimmed. Each shows a sample the way that class sees
-## it (NOVICE with the code under the letters, EXTRA without, TELEGRAPHER a
-## historic message).
+
 func _draw_difficulty_select() -> void:
 	draw_row(0, border_top(), Config.COLORS.border)
 	draw_row(1, fmt("START SHIFT - CHOOSE YOUR LICENSE CLASS"), Config.COLORS.title)
 	draw_row(2, sep_heavy(), Config.COLORS.border)
 	var action := GameState.get_selected_menu_action()
-	draw_row(rows - 4, fmt("N / X / T OR LEFT, RIGHT : CHOOSE   ENTER : SIGN IN   ESC / B : BACK"), Config.COLORS.hint)
+	draw_row(rows - 4, fmt("KEY: -. NOVICE  -..- EXTRA  - TELEGRAPHER  ...-.- / -... MENU"), Config.COLORS.hint)
 	draw_status_bar()
 	var card_cols := (cols - 10) / 3
 	for i in 3:
@@ -766,6 +804,8 @@ func _draw_license_card(r: Rect2, cls: String, selected: bool) -> void:
 	# who it's for, as a question the visitor answers for themselves
 	var sub: String = {"easy": "NEVER TRIED MORSE?", "hard": "KNOW THE CODE?", "telegram": "LOVE HISTORY?"}[cls]
 	_ink_text(left, y, sub, small, Color(INK, 0.75))
+	var class_code := Morse.encode({"easy": "N", "hard": "X", "telegram": "T"}[cls])
+	_ink_text(r.end.x - 18 - class_code.length() * adv, y, class_code, small, Color(INK, 0.55))
 	_ci.draw_rect(Rect2(left, y + 14, r.size.x - 36, 1), Color(INK, 0.4))
 	# a sample, the way this class sees it; the chosen card sends it
 	var wy := y + 52
@@ -875,8 +915,8 @@ func _draw_nickname_input() -> void:
 	draw_row(0, border_top(), Config.COLORS.border)
 	draw_row(1, fmt("OPERATOR LICENSE - ENTER YOUR CALLSIGN"), Config.COLORS.title)
 	draw_row(2, sep_heavy(), Config.COLORS.border)
-	draw_row(rows - 5, fmt("TYPE YOUR CALLSIGN OR A NICKNAME - UP TO 15 CHARACTERS"), Config.COLORS.hint)
-	draw_row(rows - 4, fmt("BACKSPACE : DELETE   ENTER : CONFIRM   ESC : ABORT"), Config.COLORS.hint)
+	draw_row(rows - 5, fmt("KEY OR TYPE YOUR CALLSIGN - UP TO 15 CHARACTERS"), Config.COLORS.hint)
+	draw_row(rows - 4, fmt("AR .-.-. CONFIRM   HH ........ DELETE LAST   SK ...-.- MENU"), Config.COLORS.hint)
 	draw_status_bar()
 	var r := Rect2(offset_x + 10 * CHAR_W, offset_y + 4 * CHAR_H, (cols - 20) * CHAR_W, 15 * CHAR_H)
 	_draw_paper(r)
@@ -900,28 +940,45 @@ func _draw_nickname_input() -> void:
 	var end_x := _ink_text(after + 8, y, typed, small * 2, INK_BLUE)
 	if GameState.cursor_visible:
 		_ci.draw_rect(Rect2(end_x + 4, y - 16, font.get_char_size(ord("M"), small * 2).x * 0.6, 32), Color(INK_BLUE, 0.8))
-	y += 60
-	# renewal: their best in this class to beat, or welcome back to a new class
+	y += 35
+	# the key's alphabet: every letter, digit and the hyphen with its code
+	_draw_callsign_table(left, y + 4, r.size.x - 72)
+	y += 4 * (small - 2)
 	var call := typed.strip_edges()
 	var best := HighScores.best_for(call, GameState.difficulty) if not call.is_empty() else {}
-	if call.is_empty():
-		_ink_text(left, y, "THIS NAME GOES ON YOUR QSL CARD AND IN THE STATION LOG", small, Color(INK, 0.6))
-	elif not HighScores.has_played(call):
-		_ink_text(left, y, "NEW OPERATOR - WELCOME TO THE LINE", small, INK)
-	else:
-		_ink_text(left, y, "RENEWAL - WELCOME BACK, %s" % call, small, INK_GREEN)
+	if not call.is_empty() and HighScores.has_played(call):
+		_ink_text(left, y, "RENEWAL - WELCOME BACK, %s" % call, small - 4, INK_GREEN)
 		if best.is_empty():
-			_ink_text(left, y + 26, "FIRST SHIFT IN %s CLASS - GOOD LUCK!" % GameState.class_name_of(GameState.difficulty), small, INK_GREEN)
+			_ink_text(left, y + 19, "FIRST SHIFT IN %s CLASS - GOOD LUCK!" % GameState.class_name_of(GameState.difficulty), small - 4, INK_GREEN)
 		else:
-			_ink_text(left, y + 26, "YOUR BEST IN THIS CLASS: %d %s. BEAT IT!" % [HighScores.points(best),
-				"TELEGRAMS" if GameState.mode == "telegram" else "WORDS"], small, INK_GREEN)
+			_ink_text(left, y + 19, "YOUR BEST IN THIS CLASS: %d %s. BEAT IT!" % [HighScores.points(best),
+				"TELEGRAMS" if GameState.mode == "telegram" else "WORDS"], small - 4, INK_GREEN)
 		if GameState.mode == "telegram":
-			_ink_text(left, y + 52, "TELEGRAM ARCHIVE: %d OF %d COLLECTED" % [HighScores.archive_of(call).size(), Radio.HISTORIC_TRAFFIC.size()], small, INK_BLUE)
-	var sig_x := _ink_text(left, r.end.y - 30, "SIGNATURE OF EXAMINER:  ", small, Color(INK, 0.5))
-	_ink_text(sig_x, r.end.y - 30, "____________________", small, Color(INK, 0.5))
+			_ink_text(left, y + 38, "TELEGRAM ARCHIVE: %d OF %d COLLECTED" % [Words.collected_telegram_count(call), Words.telegram_count()], small - 4, INK_BLUE)
+	var sig_x := _ink_text(left, r.end.y - 12, "SIGNATURE OF EXAMINER:  ", small, Color(INK, 0.5))
+	_ink_text(sig_x, r.end.y - 12, "____________________", small, Color(INK, 0.5))
 	var adv := font.get_char_size(ord("M"), small).x
-	sign_origin = Vector2(sig_x, r.end.y - 30 + small * 0.35)
+	sign_origin = Vector2(sig_x, r.end.y - 12 + small * 0.35)
 	sign_size = Vector2(21.0 * adv, small * 0.75)
+
+## A compact A-Z, 0-9 and hyphen table with the code for each, so the callsign
+## can be keyed without knowing Morse by heart.
+func _draw_callsign_table(x: float, y: float, width: float) -> void:
+	var small := font_size - 4
+	var adv := font.get_char_size(ord("M"), small).x
+	var letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+	var per_row := [10, 10, 10, 7]
+	var i := 0
+	for row in per_row.size():
+		var count: int = per_row[row]
+		var col_w := width / count
+		for col in count:
+			var c := letters[i]
+			i += 1
+			var ex := x + col * col_w
+			var ey := y + row * (small + 2)
+			_ink_text(ex, ey, c, small, INK)
+			_ink_text(ex + adv * 1.6, ey, Morse.encode(c), small, Color(INK, 0.65))
 
 # ---------------------------------------------------------------- signature
 
@@ -1116,6 +1173,7 @@ func _draw_ready_screen() -> void:
 		var go := "KEY OK!  TAP THE KEY TO START THE SHIFT"
 		var color: Color = Config.COLORS.highlight if blink_on else Config.COLORS.highlight.darkened(0.25)
 		draw_row(rows - 5, center_row(go), color)
+	draw_row(rows - 4, fmt("HOLD KEY 2 SEC AND RELEASE (OR ESC) : MENU"), Config.COLORS.hint)
 	draw_status_bar()
 
 ## Neon glow on the big letters (ported from renderer.py _create_neon_text,
@@ -1244,7 +1302,7 @@ func _draw_game_screen() -> void:
 	draw_row(17, fmt("TRANSMISSION LOG:"), Config.COLORS.text)
 	_fill_blank(LOG_TOP_ROW)
 	_draw_log_sheet()
-	draw_row(rows - 4, fmt("SPACE / KEY : TAP = DOT, HOLD = DASH   C : CLEAR   M : ETHER   ESC ESC : ABORT"), Config.COLORS.hint)
+	draw_row(rows - 4, fmt("........ / C CLEAR   .-... / M ETHER   ...-.- TWICE / ESC ESC ABORT"), Config.COLORS.hint)
 	draw_status_bar()
 
 ## Text at a grid position, no row framing.
@@ -1321,7 +1379,7 @@ func _draw_game_dynamic() -> void:
 	if GameState.current_state != GameState.State.PLAYING:
 		return
 	if _abort_armed():
-		_banner("PRESS ESC AGAIN TO ABORT THE SHIFT (NOT SAVED)", Config.COLORS.wrong)
+		_banner("SEND SK ...-.- AGAIN TO ABORT (NOT SAVED)" if abort_by_morse else "PRESS ESC AGAIN TO ABORT THE SHIFT (NOT SAVED)", Config.COLORS.wrong)
 	elif _level_banner_on():
 		if GameState.level_up:
 			_banner("GOOD KEYING - LONGER WORDS ON THE LINE NOW (%d LETTERS)" % (4 + Words.novice_level), Config.COLORS.amber)
@@ -1333,7 +1391,7 @@ func _draw_game_dynamic() -> void:
 		var tg: Dictionary = GameState.telegrams[-1]
 		if tg.get("new", false):
 			_banner("DELIVERED: %s %s - NEW IN YOUR ARCHIVE (%d/%d)" % [tg.year, tg.source,
-				HighScores.archive_of(GameState.nickname).size(), Radio.HISTORIC_TRAFFIC.size()], Config.COLORS.amber)
+				Words.collected_telegram_count(GameState.nickname), Words.telegram_count()], Config.COLORS.amber)
 		elif tg.delivered:
 			_banner("TELEGRAM DELIVERED: %s %s" % [tg.year, tg.source], Config.COLORS.correct)
 		elif int(tg.sent) == int(tg.total):
@@ -1490,10 +1548,11 @@ func _draw_practice_screen() -> void:
 	var free := mode != "koch"   # free and ear both use the whole code
 	draw_row(0, border_top(), Config.COLORS.border)
 	var names := {"koch": "KOCH METHOD", "free": "FREE PRACTICE", "ear": "BY EAR"}
-	var next_mode: String = Controller.PRACTICE_MODES[(Controller.PRACTICE_MODES.find(mode) + 1) % Controller.PRACTICE_MODES.size()]
 	var title: String = "RADIO SCHOOL - " + names[mode]
-	var other: String = "TAB : " + names[next_mode]
-	draw_row(1, fmt(title + " ".repeat(maxi(1, cols - 4 - title.length() - other.length())) + other), Config.COLORS.title)
+	var key_hint := "KEY: ...-.- MENU  -...- NEXT"
+	if mode == "ear":
+		key_hint += "  .-.-. REPLAY"
+	draw_row(1, fmt(title + " ".repeat(maxi(1, cols - 4 - title.length() - key_hint.length())) + key_hint), Config.COLORS.title)
 	draw_row(2, sep_heavy(), Config.COLORS.border)
 	draw_row(4, sep_light(), Config.COLORS.border)
 	var prompts := {"koch": "LISTEN, THEN KEY IT BACK:", "free": "KEY THIS ONE - THEN THE NEXT:", "ear": "LISTEN AND KEY WHAT YOU HEARD:"}
@@ -1515,7 +1574,7 @@ func _draw_practice_screen() -> void:
 		draw_row(25, fmt("RANDOM LETTERS AND DIGITS FROM THE WHOLE CODE - NO LESSONS"), Config.COLORS.hint)
 	else:
 		draw_row(25, fmt("A NEW CHARACTER IS ADDED WHEN YOU KEY THE LAST %d WITH %d%% RIGHT" % [Controller.KOCH_WINDOW, roundi(Controller.KOCH_PASS * 100)]), Config.COLORS.hint)
-	draw_row(rows - 4, fmt("SPACE / KEY : INPUT   TAB : MODE   C : CLEAR   M : ETHER   ESC : MENU"), Config.COLORS.hint)
+	draw_row(rows - 4, fmt("........ / C CLEAR   .-... / M ETHER   TAB NEXT MODE   ESC MENU"), Config.COLORS.hint)
 	draw_status_bar()
 
 ## Practice screen parts that change while practicing (dynamic layer).
@@ -1561,11 +1620,8 @@ func _draw_game_over() -> void:
 	draw_row(1, fmt("SHIFT OVER - YOUR QSL CARD FROM LINKMEETUP#9"), Config.COLORS.title)
 	draw_row(2, sep_heavy(), Config.COLORS.border)
 	_fill_blank(3)
-	draw_row(rows - 5, fmt("KEY A DOT       OR ENTER : NEW SHIFT AS %s" % GameState.nickname), Config.COLORS.hint)
-	draw_row(rows - 4, fmt("KEY A DASH      OR ESC : MAIN MENU         L : STATION LOG"), Config.COLORS.hint)
-	for i in 2:
-		var r := rows - 5 + i
-		_draw_morse(offset_x + 14 * CHAR_W, offset_y + r * CHAR_H + CHAR_H / 2.0, "." if i == 0 else "-", HINT_MORSE_UNIT, Config.COLORS.morse)
+	draw_row(rows - 5, fmt("DOT / ENTER : NEW SHIFT AS %s     DASH / ESC : MENU" % GameState.nickname), Config.COLORS.hint)
+	draw_row(rows - 4, fmt("HOLD KEY 2 SEC AND RELEASE (OR L) : STATION LOG"), Config.COLORS.hint)
 	draw_status_bar()
 
 ## Where the card lies once it's out (screen px).
@@ -1792,7 +1848,7 @@ func _draw_qsl_telegrams(left: float, width: float, top: float) -> void:
 		entries.append([Words.telegram[0], Words.telegram[1], Words.telegram[2],
 			"CUT OFF %d/%d" % [gs.message_sent, Words.telegram_words.size()], INK_RED])
 	_ink_text(left, top, "TELEGRAMS YOU SENT:", small, INK)
-	var arch := "YOUR ARCHIVE: %d / %d" % [HighScores.archive_of(gs.nickname).size(), Radio.HISTORIC_TRAFFIC.size()]
+	var arch := "YOUR ARCHIVE: %d / %d" % [Words.collected_telegram_count(gs.nickname), Words.telegram_count()]
 	_ink_text(left + width - arch.length() * adv, top, arch, small, INK_BLUE)
 	if entries.is_empty():
 		_ink_text(left + 21 * adv, top, "NONE", small, Color(INK, 0.5))
@@ -1843,7 +1899,7 @@ func _draw_high_scores() -> void:
 	draw_row(0, border_top(), Config.COLORS.border)
 	draw_row(1, fmt("LAST CALLERS - STATION LOG OF LINKMEETUP#9"), Config.COLORS.title)
 	draw_row(2, sep_heavy(), Config.COLORS.border)
-	draw_row(rows - 4, fmt("TAB : BEST OPERATORS OF NEXT CLASS   ESC : MAIN MENU"), Config.COLORS.hint)
+	draw_row(rows - 4, fmt("- / TAB NEXT TABLE   ...-.- / -... / ESC MENU"), Config.COLORS.hint)
 	draw_status_bar()
 	var r := Rect2(offset_x + 3 * CHAR_W, offset_y + 3 * CHAR_H + 6, (cols - 6) * CHAR_W, (rows - 8) * CHAR_H)
 	_draw_paper(r)
@@ -1921,8 +1977,13 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	last_input_time = Time.get_ticks_msec() / 1000.0
 	var key_event := event as InputEventKey
-	if key_event.keycode == KEY_SPACE and not key_event.echo and GameState.current_state != GameState.State.NICKNAME_INPUT:
-		_key_signal(key_event.pressed)
+	if key_event.keycode == KEY_SPACE:
+		if not key_event.echo:
+			if key_event.pressed:
+				_begin_morse_press(true)
+			elif space_pressed:
+				_morse_release(Time.get_ticks_msec() / 1000.0 - space_press_time)
+		return
 	if easter_egg.is_playing():
 		if key_event.pressed and not key_event.echo:
 			easter_egg.skip()
@@ -1933,8 +1994,6 @@ func _unhandled_input(event: InputEvent) -> void:
 			_toggle_fullscreen()
 			return
 		_handle_keydown(key_event)
-	elif not key_event.pressed:
-		_handle_keyup(key_event)
 
 ## Typewriter sounds for the keyboard: ESC returns the carriage, other keys
 ## click. SPACE is the Morse key (it has its sidetone).
@@ -1958,9 +2017,7 @@ func _handle_keydown(event: InputEventKey) -> void:
 		_quit(KIOSK_EXIT_CODE)  # really close: the kiosk doesn't start it again
 		return
 	if event.keycode == KEY_M and state != GameState.State.NICKNAME_INPUT:
-		Radio.toggle_ether()
-		if not Radio.enable_ether:
-			_cut_receptions()
+		_toggle_ether()
 		return
 	if state == GameState.State.MAIN_MENU:
 		_menu_keydown(event)
@@ -1979,62 +2036,100 @@ func _handle_keydown(event: InputEventKey) -> void:
 	elif state == GameState.State.HIGH_SCORES:
 		_high_scores_keydown(event)
 	elif state == GameState.State.SHIFT_END:
-		if _is_enter(event.keycode) or event.keycode == KEY_SPACE:
+		if _is_enter(event.keycode):
 			_skip_shift_end()
 
-func _handle_keyup(event: InputEventKey) -> void:
-	if event.keycode != KEY_SPACE or not space_pressed:
-		return
-	space_pressed = false
-	_morse_release(Time.get_unix_time_from_system() - space_press_time)
-
-## Telegraph key (via TelegraphKey/key_bridge.py) behaves exactly like SPACE,
-## except the press duration comes from the bridge's own clock.
 func _on_telegraph_down() -> void:
 	last_input_time = Time.get_ticks_msec() / 1000.0
-	_key_signal(true)
-	if easter_egg.is_playing():
-		easter_egg.skip()
-		return
-	var state := GameState.current_state
-	if state == GameState.State.MAIN_MENU and not telegraph_pressed:
-		telegraph_pressed = true
-		_menu_morse_press()
-	elif state == GameState.State.READY:
-		# Same as SPACE: the press that leaves READY isn't the first element.
-		if GameState.connection_phase < 2:
-			telegraph_pressed = true
-		Controller.on_key_press()
-	elif state == GameState.State.SHIFT_END:
-		_skip_shift_end()
-	elif state == GameState.State.GAME_OVER and not telegraph_pressed and _qsl_keying_open():
-		telegraph_pressed = true
-	elif state == GameState.State.PLAYING and not telegraph_pressed:
-		telegraph_pressed = true
-		Controller.on_key_press()
-	elif state == GameState.State.PRACTICE and not telegraph_pressed:
-		telegraph_pressed = true
-		Controller.on_practice_key_press()
+	_begin_morse_press(false)
 
 func _on_telegraph_up(duration: float) -> void:
 	last_input_time = Time.get_ticks_msec() / 1000.0
-	_key_signal(false)
-	if not telegraph_pressed:
+	if telegraph_pressed:
+		_morse_release(duration)
+
+func _begin_morse_press(from_space: bool) -> void:
+	if quitting or space_pressed or telegraph_pressed:
 		return
-	telegraph_pressed = false
-	_morse_release(duration)
+	var state := GameState.current_state
+	if (state == GameState.State.GAME_OVER and not _qsl_keying_open()) \
+			or (state == GameState.State.DIFFICULTY_SELECT and stamp_start >= 0.0) \
+			or (state == GameState.State.NICKNAME_INPUT and _signing()):
+		return
+	space_pressed = from_space
+	if from_space:
+		space_press_time = Time.get_ticks_msec() / 1000.0
+	telegraph_pressed = not from_space
+	if easter_egg.is_playing():
+		space_pressed = false
+		telegraph_pressed = false
+		easter_egg.skip()
+		return
+	_key_signal(true)
+	if _key_command_screen():
+		_menu_morse_press()
+	elif state in [GameState.State.READY, GameState.State.PLAYING]:
+		Controller.on_key_press()
+	elif state == GameState.State.SHIFT_END:
+		_skip_shift_end()
+	elif state == GameState.State.PRACTICE:
+		Controller.on_practice_key_press()
 
 func _morse_release(duration: float) -> void:
-	if GameState.current_state == GameState.State.MAIN_MENU:
-		_menu_morse_release(duration)
+	space_pressed = false
+	telegraph_pressed = false
+	_key_signal(false)
+	if _key_command_screen():
+		if key_press_state == GameState.current_state:
+			_menu_morse_release(duration)
+		key_press_state = -1
 	elif GameState.current_state == GameState.State.PLAYING:
 		Controller.on_key_release(duration)
 	elif GameState.current_state == GameState.State.PRACTICE:
 		Controller.on_practice_key_release(duration)
 	elif GameState.current_state == GameState.State.READY:
-		Controller.on_ready_key_release(duration)
+		TelegraphKey.set_needle(0.0)
+		if duration >= LONG_KEY_HOLD:
+			GameState.change_state(GameState.State.MAIN_MENU)
+		elif GameState.connection_phase >= 2:
+			Controller.start_game_from_ready()
+		else:
+			Controller.on_ready_key_release(duration)
 	elif GameState.current_state == GameState.State.GAME_OVER:
 		_qsl_key_release(duration)
+
+func _on_input_state_changed() -> void:
+	abort_armed_until = 0.0
+	space_pressed = false
+	telegraph_pressed = false
+	key_press_state = -1
+	_key_signal(false)
+	tape.key(false)
+	TelegraphKey.set_needle(0.0)
+	_sync_key_command_screen()
+
+## Screens the key drives as a command menu, not as a Morse key.
+func _key_command_screen() -> bool:
+	return GameState.current_state in [GameState.State.MAIN_MENU, GameState.State.DIFFICULTY_SELECT,
+		GameState.State.NICKNAME_INPUT, GameState.State.HIGH_SCORES]
+
+## Stamp the chosen class for either input device.
+func _select_license() -> void:
+	if stamp_start >= 0.0:
+		return
+	var action := GameState.get_selected_menu_action()
+	if action in ["easy", "hard", "telegram"]:
+		stamp_class = action
+		stamp_start = Time.get_ticks_msec() / 1000.0
+		Radio.stop_cw()
+		Radio.stamp()
+
+## The key's CONFIRM command on the callsign screen: sign a non-empty callsign.
+func _accept_nickname() -> void:
+	if _signing():
+		return
+	if GameState.confirm_nickname():
+		_start_signing()
 
 func _is_enter(keycode: int) -> bool:
 	return keycode == KEY_ENTER or keycode == KEY_KP_ENTER
@@ -2045,10 +2140,6 @@ func _menu_keydown(event: InputEventKey) -> void:
 		GameState.move_menu_selection(-1)
 	elif event.keycode == KEY_DOWN:
 		GameState.move_menu_selection(1)
-	elif event.keycode == KEY_SPACE:
-		space_pressed = true
-		space_press_time = Time.get_unix_time_from_system()
-		_menu_morse_press()
 	elif _is_enter(event.keycode):
 		_run_menu_action(GameState.get_selected_menu_action())
 	elif event.unicode > 0:
@@ -2084,12 +2175,7 @@ func _difficulty_keydown(event: InputEventKey) -> void:
 	elif event.keycode == KEY_DOWN or event.keycode == KEY_RIGHT:
 		GameState.move_menu_selection(1)
 	elif _is_enter(event.keycode) or (event.unicode > 0 and _select_difficulty_hotkey(char(event.unicode))):
-		var action := GameState.get_selected_menu_action()
-		if action in ["easy", "hard", "telegram"]:
-			stamp_class = action
-			stamp_start = Time.get_ticks_msec() / 1000.0
-			Radio.stop_cw()  # the sample stops where the stamp comes down
-			Radio.stamp()
+		_select_license()
 
 func _select_difficulty_hotkey(letter: String) -> bool:
 	var i := _hotkey_index(GameState.difficulty_options, letter)
@@ -2103,8 +2189,7 @@ func _nickname_keydown(event: InputEventKey) -> void:
 	if event.keycode == KEY_ESCAPE:
 		GameState.change_state(GameState.State.MAIN_MENU)
 	elif _is_enter(event.keycode):
-		if GameState.confirm_nickname():
-			_start_signing()
+		_accept_nickname()
 	elif event.keycode == KEY_BACKSPACE:
 		GameState.remove_nickname_char()
 	elif event.unicode > 0:
@@ -2115,32 +2200,29 @@ func _nickname_keydown(event: InputEventKey) -> void:
 func _ready_keydown(event: InputEventKey) -> void:
 	if event.keycode == KEY_ESCAPE:
 		GameState.change_state(GameState.State.MAIN_MENU)
-	elif event.keycode == KEY_SPACE:
-		# Key check presses are timed like in play; the press that leaves
-		# READY isn't tracked, so it doesn't become the game's first element.
-		if GameState.connection_phase < 2:
-			space_pressed = true
-			space_press_time = Time.get_unix_time_from_system()
-		Controller.on_key_press()
 
 func _game_keydown(event: InputEventKey) -> void:
 	if event.keycode == KEY_ESCAPE:
-		if _abort_armed():
-			abort_armed_until = 0.0
-			GameState.change_state(GameState.State.MAIN_MENU)
-		else:
-			abort_armed_until = Time.get_unix_time_from_system() + ABORT_CONFIRM_SECONDS
+		_request_abort(false)
 	elif event.keycode == KEY_C:
 		Controller.clear_current_input()
 		tape.cancel_letter()
-	elif event.keycode == KEY_SPACE:
-		if not space_pressed:
-			space_pressed = true
-			space_press_time = Time.get_unix_time_from_system()
-			Controller.on_key_press()
 
 func _abort_armed() -> bool:
 	return Time.get_unix_time_from_system() < abort_armed_until
+
+func _request_abort(by_morse: bool) -> void:
+	if _abort_armed() and abort_by_morse == by_morse:
+		abort_armed_until = 0.0
+		GameState.change_state(GameState.State.MAIN_MENU)
+	else:
+		abort_by_morse = by_morse
+		abort_armed_until = Time.get_unix_time_from_system() + (KEY_ABORT_CONFIRM_SECONDS if by_morse else ABORT_CONFIRM_SECONDS)
+
+func _toggle_ether() -> void:
+	Radio.toggle_ether()
+	if not Radio.enable_ether:
+		_cut_receptions()
 
 func _skip_shift_end() -> void:
 	if Time.get_unix_time_from_system() - GameState.shift_end_time >= Config.SHIFT_END_SKIP_AFTER:
@@ -2158,11 +2240,6 @@ func _practice_keydown(event: InputEventKey) -> void:
 	elif event.keycode == KEY_C:
 		Controller.clear_practice_input()
 		tape.cancel_letter()
-	elif event.keycode == KEY_SPACE:
-		if not space_pressed:
-			space_pressed = true
-			space_press_time = Time.get_unix_time_from_system()
-			Controller.on_practice_key_press()
 
 ## ENTER: another shift with the same callsign and class (via the key check);
 ## L: the station log; ESC: back to the menu.
@@ -2173,12 +2250,9 @@ func _game_over_keydown(event: InputEventKey) -> void:
 		_qsl_again()
 	elif event.keycode == KEY_L:
 		GameState.change_state(GameState.State.HIGH_SCORES)
-	elif event.keycode == KEY_SPACE and _qsl_keying_open():
-		space_pressed = true
-		space_press_time = Time.get_unix_time_from_system()
 
 ## On the QSL card the telegraph key (or SPACE) answers too: a dot for
-## another shift, a dash back to the menu. Only presses that start once the
+## another shift, a dash back to the menu, or a long hold for the log. Only presses that start once the
 ## card has been up QSL_KEY_DELAY, so the press that skipped END OF SHIFT
 ## doesn't count.
 const QSL_KEY_DELAY := 1.0
@@ -2187,7 +2261,9 @@ func _qsl_keying_open() -> bool:
 	return Time.get_unix_time_from_system() - GameState.qsl_shown_time >= QSL_KEY_DELAY
 
 func _qsl_key_release(duration: float) -> void:
-	if Rhythm.is_dot(duration):
+	if duration >= LONG_KEY_HOLD:
+		GameState.change_state(GameState.State.HIGH_SCORES)
+	elif Rhythm.is_dot(duration):
 		_qsl_again()
 	else:
 		GameState.change_state(GameState.State.MAIN_MENU)
@@ -2209,60 +2285,140 @@ func _high_scores_keydown(event: InputEventKey) -> void:
 ## The menu decodes with the same adaptive timing as play (Rhythm), so a
 ## hand that has just sped up in a shift is understood here too.
 func _menu_morse_press() -> void:
+	_sync_key_command_screen()
 	Rhythm.on_press(not menu_sequence.is_empty())
 	menu_last_element = -1.0  # no letter ends while the key is down
+	key_press_state = GameState.current_state
 
 func _menu_morse_release(duration: float) -> void:
 	menu_sequence += "." if Rhythm.on_release(duration) else "-"
 	menu_last_element = Time.get_unix_time_from_system()
 
-## Decodes Morse keyed on the main menu letter by letter; ending it with an
-## easter egg code starts EasterEgg. The menu itself is keyboard-only.
-func _update_menu_morse() -> void:
-	if GameState.current_state != GameState.State.MAIN_MENU:
+## Decodes Morse keyed on the command screens (main menu, class select,
+## callsign, station log) after the inter-letter pause. A screen change drops
+## an unfinished sequence so its release doesn't land on the next screen.
+func _sync_key_command_screen() -> void:
+	var state := GameState.current_state
+	if state != key_command_state:
+		key_command_state = state
 		menu_sequence = ""
 		menu_decoded = ""
+		menu_last_element = -1.0
+
+func _update_key_commands() -> void:
+	_sync_key_command_screen()
+	if not _key_command_screen():
 		return
 	var now := Time.get_unix_time_from_system()
 	if menu_last_element < 0.0:
 		return
 	var idle := now - menu_last_element
 	if not menu_sequence.is_empty() and idle >= Rhythm.letter_gap():
-		var letter := Morse.decode(Rhythm.settle(menu_sequence))
-		menu_decoded = (menu_decoded + (letter if not letter.is_empty() else "?")).right(12)
+		var pattern := Rhythm.settle(menu_sequence)
 		menu_sequence = ""
-		for code in EASTER_EGG_CODES:
-			if menu_decoded.ends_with(code):
-				menu_decoded = ""
-				easter_egg.play(code)
-				return
+		_on_key_command(pattern)
 	elif menu_sequence.is_empty() and idle >= MENU_MORSE_IDLE_CLEAR:
 		menu_decoded = ""
 		menu_last_element = -1.0
 
+func _on_key_command(pattern: String) -> void:
+	match GameState.current_state:
+		GameState.State.MAIN_MENU:
+			_menu_key_command(pattern)
+		GameState.State.DIFFICULTY_SELECT:
+			_difficulty_key_command(pattern)
+		GameState.State.NICKNAME_INPUT:
+			_nickname_key_command(pattern)
+		GameState.State.HIGH_SCORES:
+			_high_scores_key_command(pattern)
+
+func _menu_key_command(pattern: String) -> void:
+	if pattern in [Morse.HH, Morse.AS]:
+		menu_decoded = ""
+		menu_last_element = -1.0
+		if pattern == Morse.AS:
+			_toggle_ether()
+		return
+	var letter := Morse.decode(pattern)
+	var action: String = {"S": "start", "R": "practice", "L": "high_scores"}.get(letter, "")
+	if not action.is_empty():
+		_run_menu_action(action)
+		return
+	menu_decoded = (menu_decoded + (letter if not letter.is_empty() else "?")).right(12)
+	for code in EASTER_EGG_CODES:
+		if menu_decoded.ends_with(code):
+			menu_decoded = ""
+			menu_last_element = -1.0
+			easter_egg.play(code)
+			return
+
+## Class select: N NOVICE, X EXTRA, T TELEGRAPHER, B back to the menu.
+func _difficulty_key_command(pattern: String) -> void:
+	if stamp_start >= 0.0:
+		return
+	match pattern:
+		"-.":
+			GameState.selected_difficulty_index = 0
+			_select_license()
+		"-..-":
+			GameState.selected_difficulty_index = 1
+			_select_license()
+		"-":
+			GameState.selected_difficulty_index = 2
+			_select_license()
+		"-...", Morse.SK:
+			GameState.change_state(GameState.State.MAIN_MENU)
+
+## Callsign: letters, digits and hyphen; AR confirms, HH deletes, SK goes back.
+func _nickname_key_command(pattern: String) -> void:
+	if _signing():
+		return
+	match pattern:
+		".-.-.":
+			_accept_nickname()
+			return
+		Morse.HH:
+			GameState.remove_nickname_char()
+			return
+		Morse.SK:
+			GameState.change_state(GameState.State.MAIN_MENU)
+			return
+	var letter := Morse.decode(pattern)
+	if letter.is_empty():
+		return
+	if ALLOWED_NICK_CHARS.find(letter) != -1:
+		GameState.add_nickname_char(letter)
+
+## Station log: T cycles the table, B returns to the menu.
+func _high_scores_key_command(pattern: String) -> void:
+	match pattern:
+		"-":
+			GameState.switch_high_score_difficulty()
+		"-...", Morse.SK:
+			GameState.change_state(GameState.State.MAIN_MENU)
+
 func _blink() -> bool:
 	return Time.get_ticks_msec() % 1000 < 500
 
-func _menu_keying() -> bool:
-	return not (menu_sequence.is_empty() and menu_decoded.is_empty())
-
 func _draw_menu_dynamic() -> void:
 	_draw_ether_monitor()
-	if _menu_keying():
-		_draw_menu_morse(rows - 4)
+	_draw_menu_morse(ETHER_ROW - 1)
 
-## Faint line-noise readout of what's being keyed on the menu (in the ether
-## monitor's bottom row) — a hint that the menu listens to Morse, without
-## saying what for.
 func _draw_menu_morse(row: int) -> void:
-	# faint, on the receiver's paper (its last line is left free for it)
-	var color := Color(INK, 0.4)
-	var small := font_size - 4
-	var text := "LINE NOISE: " + " ".join(menu_decoded.split(""))
-	var x0 := offset_x + (2 + RX_PANEL_COLS) * CHAR_W + 20
+	const LABEL := "MORSE INPUT:"
+	const LEFT := 3
+	var text_col := LEFT + LABEL.length() + 2
+	draw_text_at(LEFT, row, LABEL, Config.COLORS.hint)
+	draw_text_at(text_col, row, menu_decoded, Config.COLORS.text)
+	var marks_col := text_col + menu_decoded.length() + (2 if not menu_decoded.is_empty() else 0)
+	_draw_command_marks(marks_col, row, menu_sequence, Config.COLORS.morse)
+
+func _draw_command_marks(col: int, row: int, pattern: String, color: Color) -> void:
+	var x := offset_x + col * CHAR_W
 	var y := offset_y + row * CHAR_H + CHAR_H / 2.0
-	var end := _ink_text(x0, y, text, small, color)
-	_draw_morse(end + CHAR_W, y, menu_sequence, HINT_MORSE_UNIT, color)
+	# Budget for a dash and its gap per mark so even a stuck key burst fits.
+	var max_marks := int((cols - 2 - col) * CHAR_W / (4.0 * HINT_MORSE_UNIT))
+	_draw_morse(x, y, pattern.left(maxi(0, max_marks)), HINT_MORSE_UNIT, color)
 
 # ---------------------------------------------------------------- ether monitor
 
@@ -2298,8 +2454,7 @@ func _ether_lines() -> Array:
 		if got.is_empty():
 			continue
 		out.append([rx["year"], got, elapsed < cut and elapsed < marks[-1][0] + 0.3, rx["db"], rx["source"]])
-	var room := TAPE_LINES - (1 if _menu_keying() else 0)
-	return out.slice(maxi(0, out.size() - room))
+	return out.slice(maxi(0, out.size() - TAPE_LINES))
 
 ## One strike per newly printed character, and a line feed when a new
 ## message starts printing. At most one strike per update (15 Hz).
@@ -2888,6 +3043,28 @@ func _key_signal(down: bool) -> void:
 
 func _on_letter_decoded(letter: String, correct: bool) -> void:
 	tape.label(letter, Config.COLORS.correct if correct else Config.COLORS.wrong)
+
+func _on_keyed_game_command(command: String) -> void:
+	tape.cancel_letter()
+	match command:
+		"back":
+			if GameState.current_state == GameState.State.PRACTICE:
+				Controller.leave_practice()
+				GameState.change_state(GameState.State.MAIN_MENU)
+			else:
+				_request_abort(true)
+		"clear":
+			if GameState.current_state == GameState.State.PRACTICE:
+				Controller.clear_practice_input()
+			else:
+				Controller.clear_current_input()
+		"ether":
+			_toggle_ether()
+		"next":
+			Controller.toggle_practice_mode()
+			tape.clear()
+		"replay":
+			Controller.replay_practice_sound()
 
 ## Tape rows (under the RECEIVER TAPE: label): game screen 13-15, practice
 ## and key check 12-14. Fresh paper on each entry.

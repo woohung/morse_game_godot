@@ -52,13 +52,13 @@ var _announced_gap := Config.LETTER_GAP
 var _announce_time := -INF
 var _last_release := -1.0
 
-func reset() -> void:
+func reset(initial_letter_gap := Config.LETTER_GAP) -> void:
 	dot_avg = Config.DOT_DURATION
 	dash_avg = Config.DASH_DURATION
-	gap_avg = Config.LETTER_GAP / GAP_PER_LETTER
+	gap_avg = initial_letter_gap / GAP_PER_LETTER
 	_recent_gaps.clear()
 	_seq_gaps.clear()
-	_announced_gap = Config.LETTER_GAP
+	_announced_gap = initial_letter_gap
 	_announce_time = -INF
 	_last_release = -1.0
 	_seq_durations.clear()
